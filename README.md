@@ -1,9 +1,10 @@
 # backyard-wildlife
 
 Uses [PyTorch-Wildlife](https://github.com/microsoft/CameraTraps) (MegaDetector v6)
-to process images and videos from backyard trail cams: it detects animals, sorts
-each file into confidence tiers, writes an annotated copy with bounding boxes,
-and logs every detection to a CSV.
+and [BirdNET](https://github.com/birdnet-team/birdnet) to process images and
+videos from backyard trail cams: it detects visible animals and birdsong, sorts
+each file into the appropriate output folder, writes annotated visual detections,
+and logs detections to a CSV.
 
 ## Setup
 
@@ -93,6 +94,8 @@ separate:
 For each file the processor:
 
 - runs MegaDetector v6 (on video it samples ~1 frame/second),
+- analyzes video audio with BirdNET V3 and moves positive clips to
+  `output/birdsong/` (species and confidence are included in the CSV status),
 - **moves the file immediately** after it is processed (you do not have to wait
   for the whole batch to finish detecting),
 - routes it into `output/high_confidence`, `output/med_confidence`,
@@ -104,6 +107,22 @@ For each file the processor:
 Repeat-detection elimination learns background spots from photos already
 processed in the current batch, so the first ~`RDE_MIN_REPEATS` photos route on
 raw detections; later photos in the same batch get static-box filtering.
+
+### Birdsong detection
+
+Birdsong analysis runs only for videos and uses their embedded audio track.
+Videos with a bird call at or above the threshold are routed to
+`output/birdsong/`; videos without birdsong continue through the existing visual
+confidence routing. The first video run downloads and caches the BirdNET model.
+The bundled ffmpeg dependency extracts audio, so no separate Homebrew install is
+required.
+
+The default BirdNET threshold is `0.25`. Raise it if ambient noise creates false
+positives:
+
+```bash
+WILDLIFE_BIRD_CONF_THRESHOLD=0.5 python3 process_wildlife.py
+```
 
 ### Tuning detections
 

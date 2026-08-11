@@ -2,11 +2,14 @@ import numpy as np
 import os
 import csv
 import shutil
+import subprocess
+import tempfile
 import time
 import urllib.request
 from datetime import datetime
 from PIL import Image
 import cv2
+import imageio_ffmpeg
 import torch
 from PytorchWildlife.models import detection as pw_detection
 import supervision as sv
@@ -19,6 +22,7 @@ HIGH_CONF_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/high_confidence")
 MED_CONF_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/med_confidence")
 LOW_CONF_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/low_confidence")
 EMPTIES_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/empties")
+BIRDSONG_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/birdsong")
 # Static/background false positives filtered by repeat-detection elimination.
 FALSE_POS_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/false_positives")
 OUTPUT_CSV = "backyard_wildlife_log.csv"
@@ -28,6 +32,7 @@ os.makedirs(HIGH_CONF_DIR, exist_ok=True)
 os.makedirs(MED_CONF_DIR, exist_ok=True)
 os.makedirs(LOW_CONF_DIR, exist_ok=True)
 os.makedirs(EMPTIES_DIR, exist_ok=True)
+os.makedirs(BIRDSONG_DIR, exist_ok=True)
 os.makedirs(FALSE_POS_DIR, exist_ok=True)
 os.makedirs(ANNOTATED_DIR, exist_ok=True)
 
@@ -44,6 +49,9 @@ MODEL_VERSION = os.environ.get("WILDLIFE_MODEL_VERSION", "MDV6-yolov9-c")
 # a lower threshold so those low-confidence hits reach the low_confidence tier
 # instead of disappearing. Raise this toward 0.2 if you get too many false hits.
 DETECTION_CONF_THRESHOLD = float(os.environ.get("WILDLIFE_CONF_THRESHOLD", "0.1"))
+BIRDSONG_CONF_THRESHOLD = float(
+    os.environ.get("WILDLIFE_BIRD_CONF_THRESHOLD", "0.25")
+)
 
 # Repeat-detection elimination (RDE). A fixed trail cam repeatedly flags the same
 # static object -- a branch, trunk, or rock -- as an "animal" in nearly the same
@@ -131,16 +139,23 @@ def ensure_megadetector_weights(version):
     return model_path
 
 
-print(f"Loading MegaDetector v6 model ({MODEL_VERSION})...")
-weights_path = ensure_megadetector_weights(MODEL_VERSION)
-if weights_path:
-    print(f"  Weights on disk: {weights_path}")
-load_started = time.time()
-detection_model = pw_detection.MegaDetectorV6(version=MODEL_VERSION)
-print(
-    f"  Model ready in {time.time() - load_started:.1f}s "
-    "(reloads from disk each run; that pause is normal for a one-shot script)"
-)
+def load_detection_model():
+    """Load MegaDetector once in the main process."""
+    print(f"Loading MegaDetector v6 model ({MODEL_VERSION})...")
+    weights_path = ensure_megadetector_weights(MODEL_VERSION)
+    if weights_path:
+        print(f"  Weights on disk: {weights_path}")
+    load_started = time.time()
+    model = pw_detection.MegaDetectorV6(version=MODEL_VERSION)
+    print(
+        f"  Model ready in {time.time() - load_started:.1f}s "
+        "(reloads from disk each run; that pause is normal for a one-shot script)"
+    )
+    return model
+
+
+detection_model = None
+birdsong_model = None
 
 ANIMAL_CLASS_ID = 0  # MegaDetector: 0=animal, 1=person, 2=vehicle
 results_data = []
@@ -298,6 +313,76 @@ def process_video(video_path):
     return max_conf, annotated_img
 
 
+def get_birdsong_model():
+    """Load BirdNET lazily, only when the run contains a video."""
+    global birdsong_model
+    if birdsong_model is None:
+        import birdnet
+
+        print("  Loading BirdNET V3 birdsong model (first video only)...")
+        started = time.time()
+        birdsong_model = birdnet.load("acoustic", "3.0", "onnx")
+        print(f"  BirdNET ready in {time.time() - started:.1f}s")
+    return birdsong_model
+
+
+def detect_birdsong(video_path):
+    """Extract a video's audio and return top BirdNET species detections.
+
+    The returned list contains (common_name, confidence) tuples, one per
+    species, sorted by confidence. Videos without an audio track return [].
+    """
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as audio_file:
+            temp_path = audio_file.name
+
+        command = [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-v", "error",
+            "-i", video_path,
+            "-vn",
+            "-ac", "1",
+            "-ar", "48000",
+            "-y",
+            temp_path,
+        ]
+        extracted = subprocess.run(command, capture_output=True, text=True)
+        if extracted.returncode != 0:
+            print("  -> [AUDIO] No usable audio track; skipping birdsong detection.")
+            return []
+
+        predictions = get_birdsong_model().predict(
+            temp_path,
+            top_k=5,
+            n_producers=1,
+            n_workers=1,
+            batch_size=1,
+            default_confidence_threshold=BIRDSONG_CONF_THRESHOLD,
+            show_stats=None,
+        )
+        best_by_species = {}
+        for row in predictions.to_structured_array():
+            label = str(row["species_name"])
+            common_name = label.rsplit("_", 1)[-1]
+            confidence = float(row["confidence"])
+            best_by_species[common_name] = max(
+                confidence, best_by_species.get(common_name, 0.0)
+            )
+        return sorted(
+            best_by_species.items(), key=lambda item: item[1], reverse=True
+        )[:5]
+    except Exception as exc:
+        print(f"  -> [AUDIO] Birdsong analysis failed: {exc}")
+        return []
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
 def _iou(a, b):
     """IoU of two [x1, y1, x2, y2] boxes."""
     ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
@@ -415,6 +500,30 @@ def route_photo(label, dt_obj, ext, max_conf, filtered_by_rde, timestamp_str):
     return dest_path, new_filename, final_dest_name, status_str
 
 
+def route_birdsong(label, dt_obj, ext, detections, timestamp_str):
+    """Route a video with BirdNET detections to the birdsong archive."""
+    species, max_conf = detections[0]
+    print(
+        f"  -> [BIRDSONG FOUND] [{timestamp_str}] "
+        f"{species} (Conf: {max_conf:.2f}) -> Saved to birdsong/"
+    )
+    conf_int = int(round(max_conf, 2) * 100)
+    time_slug = dt_obj.strftime("%Y-%m-%d_%H-%M-%S-%f")
+    base_slug = f"birdconf{conf_int:03d}_{label}_{time_slug}"
+    final_dest_name = unique_dest_name(base_slug, ext)
+    new_filename = f"{final_dest_name}{ext}"
+    species_summary = "; ".join(
+        f"{name} ({confidence:.2f})" for name, confidence in detections
+    )
+    return (
+        os.path.join(BIRDSONG_DIR, new_filename),
+        new_filename,
+        final_dest_name,
+        f"Birdsong Detected: {species_summary}",
+        max_conf,
+    )
+
+
 def unique_dest_name(base_slug, ext):
     """Return a destination base name whose file (base + ext) does not already
     exist in any archive tier, so two captures that share a timestamp can't
@@ -425,24 +534,19 @@ def unique_dest_name(base_slug, ext):
     final = base_slug
     while any(
         os.path.exists(os.path.join(d, final + ext))
-        for d in (HIGH_CONF_DIR, MED_CONF_DIR, LOW_CONF_DIR, EMPTIES_DIR, FALSE_POS_DIR)
+        for d in (
+            HIGH_CONF_DIR,
+            MED_CONF_DIR,
+            LOW_CONF_DIR,
+            EMPTIES_DIR,
+            FALSE_POS_DIR,
+            BIRDSONG_DIR,
+        )
     ):
         final = f"{base_slug}_{counter}"
         counter += 1
     return final
 
-
-# Scan incoming subfolders (e.g., cam1, cam2)
-if not os.path.exists(INCOMING_DIR):
-    print(f"Incoming directory not found: {INCOMING_DIR}")
-    exit(1)
-
-subfolders = [d for d in os.listdir(INCOMING_DIR) if os.path.isdir(os.path.join(INCOMING_DIR, d))]
-if not subfolders:
-    print(f"No camera subfolders found in {INCOMING_DIR}. Create cam1, cam2, etc., and drop files there!")
-    exit(0)
-
-print(f"Found camera staging folders: {subfolders}")
 
 def process_batch(label, folder_path, filenames):
     """Process one fixed-camera batch: detect, route, and move each file as it
@@ -519,10 +623,23 @@ def process_batch(label, folder_path, filenames):
         else:
             print(f"\n\n**Processing video:** {filename} ({idx}/{total})")
             max_conf, annotated_img = process_video(src_path)
+            bird_detections = detect_birdsong(src_path)
 
-            dest_path, new_filename, final_dest_name, status_str = route_photo(
-                label, dt_obj, ext, max_conf, False, timestamp_str
-            )
+            if bird_detections:
+                (
+                    dest_path,
+                    new_filename,
+                    final_dest_name,
+                    status_str,
+                    logged_conf,
+                ) = route_birdsong(
+                    label, dt_obj, ext, bird_detections, timestamp_str
+                )
+            else:
+                dest_path, new_filename, final_dest_name, status_str = route_photo(
+                    label, dt_obj, ext, max_conf, False, timestamp_str
+                )
+                logged_conf = max_conf
 
             annotated_image_path = None
             if max_conf > 0 and annotated_img is not None:
@@ -539,11 +656,11 @@ def process_batch(label, folder_path, filenames):
                 "archived_filename": new_filename,
                 "annotated_filename": annotated_image_path,
                 "status": status_str,
-                "max_confidence": round(float(max_conf), 2),
+                "max_confidence": round(float(logged_conf), 2),
             }
             print(current_result)
 
-            if max_conf > 0:
+            if max_conf > 0 or bird_detections:
                 results_data.append(current_result)
 
     if not processed_any:
@@ -556,63 +673,94 @@ def process_batch(label, folder_path, filenames):
     except OSError:
         pass
 
-# Discover batches per camera and process each independently. A camera folder
-# with subfolders treats each subfolder as its own fixed-camera batch (e.g. one
-# SD-card offload); otherwise the whole folder is a single batch. This keeps RDE
-# scoped to a period where the camera did not move.
-for camera_name in subfolders:
-    cam_folder_path = os.path.join(INCOMING_DIR, camera_name)
-    subdirs = sorted(
-        d for d in os.listdir(cam_folder_path)
-        if os.path.isdir(os.path.join(cam_folder_path, d))
-    )
-    loose_files = sorted(
-        f for f in os.listdir(cam_folder_path)
-        if os.path.isfile(os.path.join(cam_folder_path, f))
-    )
+def main():
+    """Load models and process all staged camera folders."""
+    global detection_model
 
-    if subdirs:
-        for batch in subdirs:
-            batch_path = os.path.join(cam_folder_path, batch)
-            media_files = collect_media_files(batch_path)
+    if not os.path.exists(INCOMING_DIR):
+        print(f"Incoming directory not found: {INCOMING_DIR}")
+        return 1
+
+    subfolders = [
+        d for d in os.listdir(INCOMING_DIR)
+        if os.path.isdir(os.path.join(INCOMING_DIR, d))
+    ]
+    if not subfolders:
+        print(
+            f"No camera subfolders found in {INCOMING_DIR}. "
+            "Create cam1, cam2, etc., and drop files there!"
+        )
+        return 0
+
+    print(f"Found camera staging folders: {subfolders}")
+    detection_model = load_detection_model()
+
+    # Discover batches per camera and process each independently.
+    for camera_name in subfolders:
+        cam_folder_path = os.path.join(INCOMING_DIR, camera_name)
+        subdirs = sorted(
+            d for d in os.listdir(cam_folder_path)
+            if os.path.isdir(os.path.join(cam_folder_path, d))
+        )
+        loose_files = sorted(
+            f for f in os.listdir(cam_folder_path)
+            if os.path.isfile(os.path.join(cam_folder_path, f))
+        )
+
+        if subdirs:
+            for batch in subdirs:
+                batch_path = os.path.join(cam_folder_path, batch)
+                media_files = collect_media_files(batch_path)
+                if media_files:
+                    process_batch(f"{camera_name}_{batch}", batch_path, media_files)
+                else:
+                    contents = summarize_folder_contents(batch_path)
+                    print(
+                        f"Skipping {camera_name}/{batch} "
+                        "(no .jpg/.jpeg/.png/.mp4/.avi/.mov found; "
+                        f"contains: {contents})."
+                    )
+            if loose_files:
+                process_batch(camera_name, cam_folder_path, loose_files)
+        elif loose_files:
+            process_batch(camera_name, cam_folder_path, loose_files)
+        else:
+            media_files = collect_media_files(cam_folder_path)
             if media_files:
-                process_batch(f"{camera_name}_{batch}", batch_path, media_files)
+                process_batch(camera_name, cam_folder_path, media_files)
             else:
-                contents = summarize_folder_contents(batch_path)
+                contents = summarize_folder_contents(cam_folder_path)
                 print(
-                    f"Skipping {camera_name}/{batch} (no .jpg/.jpeg/.png/.mp4/.avi/.mov found; "
+                    f"Skipping {camera_name} "
+                    "(no .jpg/.jpeg/.png/.mp4/.avi/.mov found; "
                     f"contains: {contents})."
                 )
-        if loose_files:  # any files dropped directly in the camera folder
-            process_batch(camera_name, cam_folder_path, loose_files)
-    elif loose_files:
-        process_batch(camera_name, cam_folder_path, loose_files)
+
+    csv_path = os.path.join(BASE_ARCHIVE_DIR, OUTPUT_CSV)
+    if results_data:
+        file_exists = os.path.exists(csv_path)
+        with open(csv_path, mode="a", newline="") as csv_file:
+            fieldnames = [
+                "timestamp",
+                "camera",
+                "original_filename",
+                "archived_filename",
+                "annotated_filename",
+                "status",
+                "max_confidence",
+            ]
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            if not file_exists:
+                writer.writeheader()
+            for row in results_data:
+                writer.writerow(row)
+        print(f"\nDone! Logged {len(results_data)} detection hits to {csv_path}")
     else:
-        # No top-level files and no subfolders — try a recursive scan in case the
-        # whole camera folder is one nested SD-card tree (e.g. cam1/DCIM/...).
-        media_files = collect_media_files(cam_folder_path)
-        if media_files:
-            process_batch(camera_name, cam_folder_path, media_files)
-        else:
-            contents = summarize_folder_contents(cam_folder_path)
-            print(
-                f"Skipping {camera_name} (no .jpg/.jpeg/.png/.mp4/.avi/.mov found; "
-                f"contains: {contents})."
-            )
+        print("\nDone! No detections found across scanned folders.")
 
-# Save results to CSV log
-csv_path = os.path.join(BASE_ARCHIVE_DIR, OUTPUT_CSV)
-if results_data:
-    file_exists = os.path.exists(csv_path)
-    with open(csv_path, mode="a", newline="") as csv_file:
-        fieldnames = ["timestamp", "camera", "original_filename", "archived_filename", "annotated_filename", "status", "max_confidence"]
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        if not file_exists:
-            writer.writeheader()
-        for row in results_data:
-            writer.writerow(row)
-    print(f"\nDone! Logged {len(results_data)} detection hits to {csv_path}")
-else:
-    print("\nDone! No detections found across scanned folders.")
+    print("All staged files processed and renamed successfully.")
+    return 0
 
-print("All staged files processed and renamed successfully.")
+
+if __name__ == "__main__":
+    raise SystemExit(main())
