@@ -102,7 +102,8 @@ For each file the processor:
   `output/low_confidence`, `output/empties`, or `output/false_positives` based on
   the max animal confidence, renamed with a `conf<NN>_<camera>_<timestamp>` prefix,
 - saves an annotated copy (bounding boxes + labels) to `output/annotated/`,
-- appends a row to `backyard_wildlife_log.csv`.
+- queues detection rows and flushes them to `backyard_wildlife_log.csv` every
+  50 detections (plus a final partial batch when the run finishes).
 
 Repeat-detection elimination learns background spots from photos already
 processed in the current batch, so the first ~`RDE_MIN_REPEATS` photos route on
@@ -132,6 +133,8 @@ environment variables (no code edit needed):
 | Setting | Env var | Default | Purpose |
 | --- | --- | --- | --- |
 | `DETECTION_CONF_THRESHOLD` | `WILDLIFE_CONF_THRESHOLD` | `0.1` | Lowest confidence recorded. Lower = catch more faint animals (fewer false empties); raise toward `0.2` to cut low-confidence noise. |
+| `BIRDSONG_CONF_THRESHOLD` | `WILDLIFE_BIRD_CONF_THRESHOLD` | `0.25` | Lowest BirdNET confidence routed to `output/birdsong/`. |
+| `CSV_BATCH_SIZE` | `WILDLIFE_CSV_BATCH_SIZE` | `50` | Number of detection rows buffered before appending to the CSV. |
 | `MODEL_VERSION` | `WILDLIFE_MODEL_VERSION` | `MDV6-yolov9-c` | Detector variant (e.g. `MDV6-yolov9-e` is larger/slower). Note: a bigger model does **not** reliably remove static-background false positives. |
 | `RDE_ENABLED` | `WILDLIFE_RDE` | `1` | Repeat-detection elimination on/off (`0` disables). |
 | `RDE_MIN_REPEATS` | `WILDLIFE_RDE_MIN_REPEATS` | `10` | A box location must recur in this many photos from a camera to count as background. |

@@ -26,6 +26,7 @@ BIRDSONG_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/birdsong")
 # Static/background false positives filtered by repeat-detection elimination.
 FALSE_POS_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/false_positives")
 OUTPUT_CSV = "backyard_wildlife_log.csv"
+CSV_PATH = os.path.join(BASE_ARCHIVE_DIR, OUTPUT_CSV)
 
 # Ensure destination directories exist
 os.makedirs(HIGH_CONF_DIR, exist_ok=True)
@@ -52,6 +53,7 @@ DETECTION_CONF_THRESHOLD = float(os.environ.get("WILDLIFE_CONF_THRESHOLD", "0.1"
 BIRDSONG_CONF_THRESHOLD = float(
     os.environ.get("WILDLIFE_BIRD_CONF_THRESHOLD", "0.25")
 )
+CSV_BATCH_SIZE = max(1, int(os.environ.get("WILDLIFE_CSV_BATCH_SIZE", "50")))
 
 # Repeat-detection elimination (RDE). A fixed trail cam repeatedly flags the same
 # static object -- a branch, trunk, or rock -- as an "animal" in nearly the same
@@ -159,8 +161,48 @@ birdsong_model = None
 
 ANIMAL_CLASS_ID = 0  # MegaDetector: 0=animal, 1=person, 2=vehicle
 results_data = []
+logged_result_count = 0
+CSV_FIELDNAMES = [
+    "timestamp",
+    "camera",
+    "original_filename",
+    "archived_filename",
+    "annotated_filename",
+    "status",
+    "max_confidence",
+]
 photo_extensions = (".jpg", ".jpeg", ".png")
 video_extensions = (".mp4", ".avi", ".mov")
+
+
+def flush_results(force=False):
+    """Append pending detection rows in batches and clear them from memory."""
+    global logged_result_count
+
+    if not results_data or (not force and len(results_data) < CSV_BATCH_SIZE):
+        return 0
+
+    rows = list(results_data)
+    file_has_content = os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH) > 0
+    with open(CSV_PATH, mode="a", newline="") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDNAMES)
+        if not file_has_content:
+            writer.writeheader()
+        writer.writerows(rows)
+
+    results_data.clear()
+    logged_result_count += len(rows)
+    print(
+        f"  [CSV] Flushed {len(rows)} detection row(s) "
+        f"({logged_result_count} total) to {CSV_PATH}"
+    )
+    return len(rows)
+
+
+def queue_result(result):
+    """Queue one CSV result and flush automatically at the batch size."""
+    results_data.append(result)
+    flush_results()
 
 
 def collect_media_files(folder_path):
@@ -616,7 +658,7 @@ def process_batch(label, folder_path, filenames):
             print(current_result)
 
             if max_conf > 0 or filtered_by_rde:
-                results_data.append(current_result)
+                queue_result(current_result)
 
             rde_items.append({"detections": detections, "normalized_coords": norm})
 
@@ -661,7 +703,7 @@ def process_batch(label, folder_path, filenames):
             print(current_result)
 
             if max_conf > 0 or bird_detections:
-                results_data.append(current_result)
+                queue_result(current_result)
 
     if not processed_any:
         print(f"  Warning: no processable media in batch {label}. "
@@ -675,7 +717,11 @@ def process_batch(label, folder_path, filenames):
 
 def main():
     """Load models and process all staged camera folders."""
-    global detection_model
+    global detection_model, logged_result_count
+
+    # main() can be called in tests or an interactive process more than once.
+    results_data.clear()
+    logged_result_count = 0
 
     if not os.path.exists(INCOMING_DIR):
         print(f"Incoming directory not found: {INCOMING_DIR}")
@@ -736,25 +782,11 @@ def main():
                     f"contains: {contents})."
                 )
 
-    csv_path = os.path.join(BASE_ARCHIVE_DIR, OUTPUT_CSV)
-    if results_data:
-        file_exists = os.path.exists(csv_path)
-        with open(csv_path, mode="a", newline="") as csv_file:
-            fieldnames = [
-                "timestamp",
-                "camera",
-                "original_filename",
-                "archived_filename",
-                "annotated_filename",
-                "status",
-                "max_confidence",
-            ]
-            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-            if not file_exists:
-                writer.writeheader()
-            for row in results_data:
-                writer.writerow(row)
-        print(f"\nDone! Logged {len(results_data)} detection hits to {csv_path}")
+    flush_results(force=True)
+    if logged_result_count:
+        print(
+            f"\nDone! Logged {logged_result_count} detection hits to {CSV_PATH}"
+        )
     else:
         print("\nDone! No detections found across scanned folders.")
 
