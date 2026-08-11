@@ -75,22 +75,27 @@ MEGADETECTOR_WEIGHT_SPECS = {
     "MDV6-yolov9-c": (
         "MDV6b-yolov9-c.pt",
         "https://zenodo.org/records/15398270/files/MDV6-yolov9-c.pt?download=1",
+        ("MDV6-yolov9-c.pt", "MDV6-yolov9-c (1).pt"),
     ),
     "MDV6-yolov9-e": (
         "MDV6-yolov9-e-1280.pt",
         "https://zenodo.org/records/15398270/files/MDV6-yolov9-e-1280.pt?download=1",
+        (),
     ),
     "MDV6-yolov10-c": (
         "MDV6-yolov10-c.pt",
         "https://zenodo.org/records/15398270/files/MDV6-yolov10-c.pt?download=1",
+        (),
     ),
     "MDV6-yolov10-e": (
         "MDV6-yolov10-e-1280.pt",
         "https://zenodo.org/records/15398270/files/MDV6-yolov10-e-1280.pt?download=1",
+        (),
     ),
     "MDV6-rtdetr-c": (
         "MDV6b-rtdetr-c.pt",
         "https://zenodo.org/records/15398270/files/MDV6-rtdetr-c.pt?download=1",
+        (),
     ),
 }
 
@@ -100,14 +105,29 @@ def ensure_megadetector_weights(version):
     spec = MEGADETECTOR_WEIGHT_SPECS.get(version)
     if not spec:
         return None
-    cache_name, url = spec
+    cache_name, url, legacy_names = spec
     ckpt_dir = os.path.join(torch.hub.get_dir(), "checkpoints")
     model_path = os.path.join(ckpt_dir, cache_name)
     if os.path.isfile(model_path):
         return model_path
     os.makedirs(ckpt_dir, exist_ok=True)
+
+    # Reuse weights that older PytorchWildlife runs downloaded under the URL's
+    # filename. Its cache check expects a different filename, which is why
+    # repeated runs can leave both the original and "(1)" copies behind.
+    for legacy_name in legacy_names:
+        legacy_path = os.path.join(ckpt_dir, legacy_name)
+        if os.path.isfile(legacy_path) and os.path.getsize(legacy_path) > 10_000_000:
+            temp_path = f"{model_path}.tmp"
+            print(f"  Reusing cached weights: {legacy_path}")
+            shutil.copy2(legacy_path, temp_path)
+            os.replace(temp_path, model_path)
+            return model_path
+
     print(f"  Downloading weights (~51 MB) to {model_path} (one-time)...")
-    urllib.request.urlretrieve(url, model_path)
+    temp_path = f"{model_path}.tmp"
+    urllib.request.urlretrieve(url, temp_path)
+    os.replace(temp_path, model_path)
     return model_path
 
 

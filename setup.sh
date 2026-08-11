@@ -48,12 +48,20 @@ python3 -m pip install $PIP_TARGET_FLAG -r requirements.txt
 CKPT_DIR="$(python3 -c 'import torch, os; print(os.path.join(torch.hub.get_dir(), "checkpoints"))')"
 MODEL_PATH="$CKPT_DIR/MDV6b-yolov9-c.pt"
 MODEL_URL="https://zenodo.org/records/15398270/files/MDV6-yolov9-c.pt?download=1"
+LEGACY_MODEL_PATH="$CKPT_DIR/MDV6-yolov9-c.pt"
+LEGACY_NUMBERED_MODEL_PATH="$CKPT_DIR/MDV6-yolov9-c (1).pt"
 mkdir -p "$CKPT_DIR"
-if [ ! -f "$MODEL_PATH" ]; then
+if [ -f "$MODEL_PATH" ]; then
+  echo "MegaDetector v6 weights already cached at $MODEL_PATH"
+elif [ -f "$LEGACY_MODEL_PATH" ]; then
+  echo "Reusing existing MegaDetector weights at $LEGACY_MODEL_PATH"
+  cp -p "$LEGACY_MODEL_PATH" "$MODEL_PATH"
+elif [ -f "$LEGACY_NUMBERED_MODEL_PATH" ]; then
+  echo "Reusing existing MegaDetector weights at $LEGACY_NUMBERED_MODEL_PATH"
+  cp -p "$LEGACY_NUMBERED_MODEL_PATH" "$MODEL_PATH"
+else
   echo "Downloading MegaDetector v6 weights to $MODEL_PATH ..."
   curl -fL --retry 4 --retry-delay 4 -o "$MODEL_PATH" "$MODEL_URL"
-else
-  echo "MegaDetector v6 weights already cached at $MODEL_PATH"
 fi
 
 # Verify the weights load from cache (no download, no network required).

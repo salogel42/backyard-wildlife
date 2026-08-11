@@ -60,7 +60,8 @@ You should **not** see a full ~51 MB download on every run. Weights are cached
 under `~/.cache/torch/hub/checkpoints/` (for the default model,
 `MDV6b-yolov9-c.pt`). Run `./setup.sh` once to pre-download them, or let the
 first run download and cache them. If you still see a progress bar filling to
-~51 MB every time, the cache file is missing or misnamed — re-run `./setup.sh`.
+~51 MB every time, pull the latest script or re-run `./setup.sh`; either will
+reuse an older `MDV6-yolov9-c.pt` file under the name the library expects.
 
 To avoid the per-run load pause entirely you would need a long-running worker
 that keeps the model loaded (not supported yet).
