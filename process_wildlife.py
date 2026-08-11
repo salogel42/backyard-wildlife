@@ -2,9 +2,12 @@ import numpy as np
 import os
 import csv
 import shutil
+import time
+import urllib.request
 from datetime import datetime
 from PIL import Image
 import cv2
+import torch
 from PytorchWildlife.models import detection as pw_detection
 import supervision as sv
 
@@ -65,8 +68,59 @@ RDE_KEEP_CONF = float(os.environ.get("WILDLIFE_RDE_KEEP_CONF", "0.7"))
 # through the spot once (it isn't there in >= RDE_MIN_REPEATS frames).
 RDE_IOU_THRESHOLD = float(os.environ.get("WILDLIFE_RDE_IOU", "0.6"))
 
+# PytorchWildlife 1.3.x checks torch.hub/checkpoints/<MODEL_NAME> before downloading.
+# For MDV6-yolov9-c the library expects "MDV6b-yolov9-c.pt" (note the "b") but wget
+# would otherwise save "MDV6-yolov9-c.pt", causing a ~51 MB re-download every run.
+MEGADETECTOR_WEIGHT_SPECS = {
+    "MDV6-yolov9-c": (
+        "MDV6b-yolov9-c.pt",
+        "https://zenodo.org/records/15398270/files/MDV6-yolov9-c.pt?download=1",
+    ),
+    "MDV6-yolov9-e": (
+        "MDV6-yolov9-e-1280.pt",
+        "https://zenodo.org/records/15398270/files/MDV6-yolov9-e-1280.pt?download=1",
+    ),
+    "MDV6-yolov10-c": (
+        "MDV6-yolov10-c.pt",
+        "https://zenodo.org/records/15398270/files/MDV6-yolov10-c.pt?download=1",
+    ),
+    "MDV6-yolov10-e": (
+        "MDV6-yolov10-e-1280.pt",
+        "https://zenodo.org/records/15398270/files/MDV6-yolov10-e-1280.pt?download=1",
+    ),
+    "MDV6-rtdetr-c": (
+        "MDV6b-rtdetr-c.pt",
+        "https://zenodo.org/records/15398270/files/MDV6-rtdetr-c.pt?download=1",
+    ),
+}
+
+
+def ensure_megadetector_weights(version):
+    """Return the on-disk weight path, downloading once if missing."""
+    spec = MEGADETECTOR_WEIGHT_SPECS.get(version)
+    if not spec:
+        return None
+    cache_name, url = spec
+    ckpt_dir = os.path.join(torch.hub.get_dir(), "checkpoints")
+    model_path = os.path.join(ckpt_dir, cache_name)
+    if os.path.isfile(model_path):
+        return model_path
+    os.makedirs(ckpt_dir, exist_ok=True)
+    print(f"  Downloading weights (~51 MB) to {model_path} (one-time)...")
+    urllib.request.urlretrieve(url, model_path)
+    return model_path
+
+
 print(f"Loading MegaDetector v6 model ({MODEL_VERSION})...")
+weights_path = ensure_megadetector_weights(MODEL_VERSION)
+if weights_path:
+    print(f"  Weights on disk: {weights_path}")
+load_started = time.time()
 detection_model = pw_detection.MegaDetectorV6(version=MODEL_VERSION)
+print(
+    f"  Model ready in {time.time() - load_started:.1f}s "
+    "(reloads from disk each run; that pause is normal for a one-shot script)"
+)
 
 ANIMAL_CLASS_ID = 0  # MegaDetector: 0=animal, 1=person, 2=vehicle
 results_data = []

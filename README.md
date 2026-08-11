@@ -50,6 +50,21 @@ run the processor:
 python3 process_wildlife.py
 ```
 
+### Model startup (every run)
+
+Each time you run the script it **loads the detector from disk into memory**
+(~5–15 seconds on a modern laptop). That is expected: the process exits after
+each batch, so the model is not kept in RAM between runs.
+
+You should **not** see a full ~51 MB download on every run. Weights are cached
+under `~/.cache/torch/hub/checkpoints/` (for the default model,
+`MDV6b-yolov9-c.pt`). Run `./setup.sh` once to pre-download them, or let the
+first run download and cache them. If you still see a progress bar filling to
+~51 MB every time, the cache file is missing or misnamed — re-run `./setup.sh`.
+
+To avoid the per-run load pause entirely you would need a long-running worker
+that keeps the model loaded (not supported yet).
+
 ### Batches (important if the camera can move)
 
 Repeat-detection elimination assumes the camera didn't move within the set of
