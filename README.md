@@ -71,6 +71,9 @@ separate:
   A camera folder with no subfolders is treated as one batch (the simple case).
   Archived files and the CSV `camera` column are labeled `cam1_2026-08-05`, etc.
 
+  Nested SD-card folders (e.g. `DCIM/100MEDIA/*.jpg`) are scanned recursively
+  inside each batch folder, so you can copy a card offload without flattening it.
+
 For each file the processor:
 
 - runs MegaDetector v6 (on video it samples ~1 frame/second),

@@ -74,6 +74,48 @@ photo_extensions = (".jpg", ".jpeg", ".png")
 video_extensions = (".mp4", ".avi", ".mov")
 
 
+def collect_media_files(folder_path):
+    """Return sorted relative paths to photo/video files under folder_path.
+
+    Trail-cam SD cards are often copied with nested folders (e.g.
+    DCIM/100MEDIA/*.jpg). A non-recursive listdir only sees the top-level
+    directory names and silently skips every actual photo.
+    """
+    found = []
+    for root, _dirs, files in os.walk(folder_path):
+        for name in files:
+            ext = os.path.splitext(name)[1].lower()
+            if ext in photo_extensions or ext in video_extensions:
+                rel = os.path.relpath(os.path.join(root, name), folder_path)
+                found.append(rel)
+    return sorted(found)
+
+
+def summarize_folder_contents(folder_path, limit=8):
+    """Short directory listing for logs when no media files are found."""
+    try:
+        names = sorted(os.listdir(folder_path))
+    except OSError:
+        return "(unreadable)"
+    if not names:
+        return "(empty)"
+    head = names[:limit]
+    suffix = f", ... (+{len(names) - limit} more)" if len(names) > limit else ""
+    return ", ".join(head) + suffix
+
+
+def remove_empty_parents(file_path, stop_at):
+    """Remove empty parent directories up to stop_at (stop_at itself is kept)."""
+    parent = os.path.dirname(file_path)
+    stop_abs = os.path.abspath(stop_at)
+    while parent and os.path.abspath(parent) != stop_abs:
+        try:
+            os.rmdir(parent)
+        except OSError:
+            break
+        parent = os.path.dirname(parent)
+
+
 def annotate_image_with_detections(img, detections):
     """Draws bounding boxes and labels on a PIL Image using Supervision."""
     img_np = np.array(img)
@@ -287,7 +329,7 @@ def process_batch(label, folder_path, filenames):
     scoped to a single batch because swapping the card can nudge the camera,
     which shifts the background and would otherwise break the clustering.
     """
-    print(f"\n--- Processing batch {label} ({len(filenames)} items) ---")
+    print(f"\n--- Processing batch {label} ({len(filenames)} media file(s)) ---")
 
     # Pass 1: run detection on every file. For photos we store only lightweight
     # detection metadata (no images) so this scales to thousands of files.
@@ -315,6 +357,11 @@ def process_batch(label, folder_path, filenames):
                 "dt_obj": dt_obj, "timestamp_str": timestamp_str,
                 "max_conf": max_conf, "annotated_img": annotated_img,
             })
+
+    if not photo_items and not video_items:
+        print(f"  Warning: no processable media in batch {label}. "
+              f"Expected .jpg/.jpeg/.png/.mp4/.avi/.mov under {folder_path}")
+        return
 
     # Identify static/background locations for this camera.
     static_locations = find_static_locations(photo_items)
@@ -390,6 +437,7 @@ def process_batch(label, folder_path, filenames):
                 print(f"  (could not annotate {filename}: {e})")
 
         shutil.move(item["src_path"], dest_path)
+        remove_empty_parents(item["src_path"], folder_path)
 
         current_result = {
             "timestamp": timestamp_str,
@@ -446,6 +494,7 @@ def process_batch(label, folder_path, filenames):
             annotated_img.save(annotated_image_path)
 
         shutil.move(item["src_path"], dest_path)
+        remove_empty_parents(item["src_path"], folder_path)
 
         current_result = {
             "timestamp": timestamp_str,
@@ -460,6 +509,11 @@ def process_batch(label, folder_path, filenames):
 
         if max_conf > 0:
             results_data.append(current_result)
+
+    try:
+        os.rmdir(folder_path)
+    except OSError:
+        pass
 
 # Discover batches per camera and process each independently. A camera folder
 # with subfolders treats each subfolder as its own fixed-camera batch (e.g. one
@@ -479,17 +533,31 @@ for camera_name in subfolders:
     if subdirs:
         for batch in subdirs:
             batch_path = os.path.join(cam_folder_path, batch)
-            batch_files = sorted(os.listdir(batch_path))
-            if batch_files:
-                process_batch(f"{camera_name}_{batch}", batch_path, batch_files)
+            media_files = collect_media_files(batch_path)
+            if media_files:
+                process_batch(f"{camera_name}_{batch}", batch_path, media_files)
             else:
-                print(f"Skipping {camera_name}/{batch} (empty folder).")
+                contents = summarize_folder_contents(batch_path)
+                print(
+                    f"Skipping {camera_name}/{batch} (no .jpg/.jpeg/.png/.mp4/.avi/.mov found; "
+                    f"contains: {contents})."
+                )
         if loose_files:  # any files dropped directly in the camera folder
             process_batch(camera_name, cam_folder_path, loose_files)
     elif loose_files:
         process_batch(camera_name, cam_folder_path, loose_files)
     else:
-        print(f"Skipping {camera_name} (empty folder).")
+        # No top-level files and no subfolders — try a recursive scan in case the
+        # whole camera folder is one nested SD-card tree (e.g. cam1/DCIM/...).
+        media_files = collect_media_files(cam_folder_path)
+        if media_files:
+            process_batch(camera_name, cam_folder_path, media_files)
+        else:
+            contents = summarize_folder_contents(cam_folder_path)
+            print(
+                f"Skipping {camera_name} (no .jpg/.jpeg/.png/.mp4/.avi/.mov found; "
+                f"contains: {contents})."
+            )
 
 # Save results to CSV log
 csv_path = os.path.join(BASE_ARCHIVE_DIR, OUTPUT_CSV)
