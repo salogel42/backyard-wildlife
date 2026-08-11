@@ -77,11 +77,17 @@ separate:
 For each file the processor:
 
 - runs MegaDetector v6 (on video it samples ~1 frame/second),
-- moves it out of `incoming/` into `output/high_confidence`, `output/med_confidence`,
+- **moves the file immediately** after it is processed (you do not have to wait
+  for the whole batch to finish detecting),
+- routes it into `output/high_confidence`, `output/med_confidence`,
   `output/low_confidence`, `output/empties`, or `output/false_positives` based on
   the max animal confidence, renamed with a `conf<NN>_<camera>_<timestamp>` prefix,
 - saves an annotated copy (bounding boxes + labels) to `output/annotated/`,
 - appends a row to `backyard_wildlife_log.csv`.
+
+Repeat-detection elimination learns background spots from photos already
+processed in the current batch, so the first ~`RDE_MIN_REPEATS` photos route on
+raw detections; later photos in the same batch get static-box filtering.
 
 ### Tuning detections
 

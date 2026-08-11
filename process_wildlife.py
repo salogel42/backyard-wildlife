@@ -293,6 +293,54 @@ def find_static_locations(photo_items):
     return static
 
 
+def apply_rde_filter(detections, normalized_coords, static_locations):
+    """Drop animal boxes that overlap a recurring background location."""
+    if detections is None or len(detections) == 0 or not static_locations:
+        return detections
+    mask = np.ones(len(detections), dtype=bool)
+    for i in range(len(detections)):
+        if int(detections.class_id[i]) != ANIMAL_CLASS_ID:
+            continue
+        if float(detections.confidence[i]) >= RDE_KEEP_CONF:
+            continue
+        if any(_iou(loc, normalized_coords[i]) >= RDE_IOU_THRESHOLD for loc in static_locations):
+            mask[i] = False
+    return detections[mask]
+
+
+def route_photo(label, dt_obj, ext, max_conf, filtered_by_rde, timestamp_str):
+    """Pick archive tier and status string for a photo."""
+    if filtered_by_rde:
+        print(f"  -> [FALSE POSITIVE / RDE] [{timestamp_str}] recurring background box removed -> false_positives/")
+        tier_dir = FALSE_POS_DIR
+        status_str = "Repeat Detection (filtered)"
+    elif max_conf >= 0.7:
+        print(f"  -> [ANIMAL FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to high_confidence/")
+        tier_dir = HIGH_CONF_DIR
+        status_str = "Animal Detected"
+    elif max_conf >= 0.3:
+        print(f"  -> [ANIMAL MAYBE FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to med_confidence/")
+        tier_dir = MED_CONF_DIR
+        status_str = "Animal Detected"
+    elif max_conf > 0:
+        print(f"  -> [LOW CONFIDENCE] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to low_confidence/")
+        tier_dir = LOW_CONF_DIR
+        status_str = "Low Confidence"
+    else:
+        print(f"  -> [Empty] Archiving to empties/")
+        tier_dir = EMPTIES_DIR
+        status_str = "Empty"
+
+    conf_int = int(round(max_conf, 2) * 100)
+    conf_prefix = f"conf{conf_int:03d}"
+    time_slug = dt_obj.strftime("%Y-%m-%d_%H-%M-%S-%f")
+    base_slug = f"{conf_prefix}_{label}_{time_slug}"
+    final_dest_name = unique_dest_name(base_slug, ext)
+    new_filename = f"{final_dest_name}{ext}"
+    dest_path = os.path.join(tier_dir, new_filename)
+    return dest_path, new_filename, final_dest_name, status_str
+
+
 def unique_dest_name(base_slug, ext):
     """Return a destination base name whose file (base + ext) does not already
     exist in any archive tier, so two captures that share a timestamp can't
@@ -323,192 +371,111 @@ if not subfolders:
 print(f"Found camera staging folders: {subfolders}")
 
 def process_batch(label, folder_path, filenames):
-    """Process one fixed-camera batch: detect all files, run RDE within the
-    batch, then route/move. A "batch" is files captured while the camera did not
-    move (typically one SD-card offload). RDE and any static-scene model are
-    scoped to a single batch because swapping the card can nudge the camera,
-    which shifts the background and would otherwise break the clustering.
+    """Process one fixed-camera batch: detect, route, and move each file as it
+    is processed (no waiting for the whole batch). Repeat-detection elimination
+    uses only photos already processed in this batch, so early photos route on
+    raw detections until enough repeats establish a background location.
     """
-    print(f"\n--- Processing batch {label} ({len(filenames)} media file(s)) ---")
+    print(f"\n--- Processing batch {label} ({len(filenames)} media file(s); moving each as processed) ---")
 
-    # Pass 1: run detection on every file. For photos we store only lightweight
-    # detection metadata (no images) so this scales to thousands of files.
-    photo_items = []
-    video_items = []
-    for filename in filenames:
+    rde_items = []
+    rde_announced = False
+    total = len(filenames)
+    processed_any = False
+
+    for idx, filename in enumerate(filenames, start=1):
         ext = os.path.splitext(filename)[1].lower()
         if ext not in photo_extensions and ext not in video_extensions:
             continue
 
         src_path = os.path.join(folder_path, filename)
         dt_obj, timestamp_str = get_file_timestamp(src_path)
+        processed_any = True
 
         if ext in photo_extensions:
+            print(f"\n\n**Processing photo:** {filename} ({idx}/{total})")
             detections, norm = detect_image(src_path)
-            photo_items.append({
-                "filename": filename, "src_path": src_path, "ext": ext,
-                "dt_obj": dt_obj, "timestamp_str": timestamp_str,
-                "detections": detections, "normalized_coords": norm,
-            })
-        else:
-            max_conf, annotated_img = process_video(src_path)
-            video_items.append({
-                "filename": filename, "src_path": src_path, "ext": ext,
-                "dt_obj": dt_obj, "timestamp_str": timestamp_str,
-                "max_conf": max_conf, "annotated_img": annotated_img,
-            })
 
-    if not photo_items and not video_items:
+            static_locations = find_static_locations(rde_items)
+            if static_locations and not rde_announced:
+                print(
+                    f"  [RDE] Recurring background location(s) detected in >= "
+                    f"{RDE_MIN_REPEATS} photos; filtering them out on subsequent files."
+                )
+                rde_announced = True
+
+            had_animal = max_animal_conf(detections) > 0.0
+            kept = apply_rde_filter(detections, norm, static_locations)
+            max_conf = max_animal_conf(kept)
+            filtered_by_rde = had_animal and max_conf == 0.0
+
+            dest_path, new_filename, final_dest_name, status_str = route_photo(
+                label, dt_obj, ext, max_conf, filtered_by_rde, timestamp_str
+            )
+
+            annotated_image_path = None
+            if max_conf > 0 and kept is not None and len(kept) > 0:
+                try:
+                    img = Image.open(src_path).convert("RGB")
+                    annotated_img = annotate_image_with_detections(img, kept)
+                    annotated_image_path = os.path.join(ANNOTATED_DIR, f"{final_dest_name}.jpg")
+                    annotated_img.save(annotated_image_path)
+                except Exception as e:
+                    print(f"  (could not annotate {filename}: {e})")
+
+            shutil.move(src_path, dest_path)
+            remove_empty_parents(src_path, folder_path)
+
+            current_result = {
+                "timestamp": timestamp_str,
+                "camera": label,
+                "original_filename": filename,
+                "archived_filename": new_filename,
+                "annotated_filename": annotated_image_path,
+                "status": status_str,
+                "max_confidence": round(float(max_conf), 2),
+            }
+            print(current_result)
+
+            if max_conf > 0 or filtered_by_rde:
+                results_data.append(current_result)
+
+            rde_items.append({"detections": detections, "normalized_coords": norm})
+
+        else:
+            print(f"\n\n**Processing video:** {filename} ({idx}/{total})")
+            max_conf, annotated_img = process_video(src_path)
+
+            dest_path, new_filename, final_dest_name, status_str = route_photo(
+                label, dt_obj, ext, max_conf, False, timestamp_str
+            )
+
+            annotated_image_path = None
+            if max_conf > 0 and annotated_img is not None:
+                annotated_image_path = os.path.join(ANNOTATED_DIR, f"{final_dest_name}.jpg")
+                annotated_img.save(annotated_image_path)
+
+            shutil.move(src_path, dest_path)
+            remove_empty_parents(src_path, folder_path)
+
+            current_result = {
+                "timestamp": timestamp_str,
+                "camera": label,
+                "original_filename": filename,
+                "archived_filename": new_filename,
+                "annotated_filename": annotated_image_path,
+                "status": status_str,
+                "max_confidence": round(float(max_conf), 2),
+            }
+            print(current_result)
+
+            if max_conf > 0:
+                results_data.append(current_result)
+
+    if not processed_any:
         print(f"  Warning: no processable media in batch {label}. "
               f"Expected .jpg/.jpeg/.png/.mp4/.avi/.mov under {folder_path}")
         return
-
-    # Identify static/background locations for this camera.
-    static_locations = find_static_locations(photo_items)
-    if static_locations:
-        print(f"  [RDE] {len(static_locations)} recurring background location(s) "
-              f"detected in >= {RDE_MIN_REPEATS} photos; filtering them out.")
-
-    # Pass 2: filter static detections, route, annotate survivors, move, log.
-    for item in photo_items:
-        detections = item["detections"]
-        filename = item["filename"]
-        timestamp_str = item["timestamp_str"]
-        print(f"\n\n**Processing photo:** {filename}")
-
-        had_animal = max_animal_conf(detections) > 0.0
-
-        # Build a keep-mask that drops animal boxes matching a static location.
-        kept = detections
-        if detections is not None and len(detections) > 0 and static_locations:
-            norm = item["normalized_coords"]
-            mask = np.ones(len(detections), dtype=bool)
-            for i in range(len(detections)):
-                if int(detections.class_id[i]) != ANIMAL_CLASS_ID:
-                    continue
-                if float(detections.confidence[i]) >= RDE_KEEP_CONF:
-                    continue  # trust strong detections (e.g. a squirrel on the oak)
-                if any(_iou(loc, norm[i]) >= RDE_IOU_THRESHOLD for loc in static_locations):
-                    mask[i] = False
-            kept = detections[mask]
-
-        max_conf = max_animal_conf(kept)
-        filtered_by_rde = had_animal and max_conf == 0.0
-
-        dt_obj = item["dt_obj"]
-        conf_int = int(round(max_conf, 2) * 100)
-        conf_prefix = f"conf{conf_int:03d}"
-        time_slug = dt_obj.strftime("%Y-%m-%d_%H-%M-%S-%f")
-        base_slug = f"{conf_prefix}_{label}_{time_slug}"
-        final_dest_name = unique_dest_name(base_slug, item["ext"])
-        new_filename = f"{final_dest_name}{item['ext']}"
-
-        # Route into final archive based on tiered confidence.
-        if filtered_by_rde:
-            print(f"  -> [FALSE POSITIVE / RDE] [{timestamp_str}] recurring background box removed -> false_positives/")
-            dest_path = os.path.join(FALSE_POS_DIR, new_filename)
-            status_str = "Repeat Detection (filtered)"
-        elif max_conf >= 0.7:
-            print(f"  -> [ANIMAL FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to high_confidence/")
-            dest_path = os.path.join(HIGH_CONF_DIR, new_filename)
-            status_str = "Animal Detected"
-        elif max_conf >= 0.3:
-            print(f"  -> [ANIMAL MAYBE FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to med_confidence/")
-            dest_path = os.path.join(MED_CONF_DIR, new_filename)
-            status_str = "Animal Detected"
-        elif max_conf > 0:
-            print(f"  -> [LOW CONFIDENCE] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to low_confidence/")
-            dest_path = os.path.join(LOW_CONF_DIR, new_filename)
-            status_str = "Low Confidence"
-        else:
-            print(f"  -> [Empty] Archiving to empties/")
-            dest_path = os.path.join(EMPTIES_DIR, new_filename)
-            status_str = "Empty"
-
-        # Annotate surviving detections (re-open the image only when needed).
-        annotated_image_path = None
-        if max_conf > 0 and kept is not None and len(kept) > 0:
-            try:
-                img = Image.open(item["src_path"]).convert("RGB")
-                annotated_img = annotate_image_with_detections(img, kept)
-                annotated_image_path = os.path.join(ANNOTATED_DIR, f"{final_dest_name}.jpg")
-                annotated_img.save(annotated_image_path)
-            except Exception as e:
-                print(f"  (could not annotate {filename}: {e})")
-
-        shutil.move(item["src_path"], dest_path)
-        remove_empty_parents(item["src_path"], folder_path)
-
-        current_result = {
-            "timestamp": timestamp_str,
-            "camera": label,
-            "original_filename": filename,
-            "archived_filename": new_filename,
-            "annotated_filename": annotated_image_path,
-            "status": status_str,
-            "max_confidence": round(float(max_conf), 2),
-        }
-        print(current_result)
-
-        # Log everything except pure empties (RDE-filtered files are logged so
-        # you can audit what was removed as background).
-        if max_conf > 0 or filtered_by_rde:
-            results_data.append(current_result)
-
-    # Videos: no RDE, route by their aggregated confidence.
-    for item in video_items:
-        filename = item["filename"]
-        timestamp_str = item["timestamp_str"]
-        max_conf = item["max_conf"]
-        annotated_img = item["annotated_img"]
-        print(f"\n\n**Processing video:** {filename}")
-
-        dt_obj = item["dt_obj"]
-        conf_int = int(round(max_conf, 2) * 100)
-        conf_prefix = f"conf{conf_int:03d}"
-        time_slug = dt_obj.strftime("%Y-%m-%d_%H-%M-%S-%f")
-        base_slug = f"{conf_prefix}_{label}_{time_slug}"
-        final_dest_name = unique_dest_name(base_slug, item["ext"])
-        new_filename = f"{final_dest_name}{item['ext']}"
-
-        if max_conf >= 0.7:
-            print(f"  -> [ANIMAL FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to high_confidence/")
-            dest_path = os.path.join(HIGH_CONF_DIR, new_filename)
-            status_str = "Animal Detected"
-        elif max_conf >= 0.3:
-            print(f"  -> [ANIMAL MAYBE FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to med_confidence/")
-            dest_path = os.path.join(MED_CONF_DIR, new_filename)
-            status_str = "Animal Detected"
-        elif max_conf > 0:
-            print(f"  -> [LOW CONFIDENCE] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to low_confidence/")
-            dest_path = os.path.join(LOW_CONF_DIR, new_filename)
-            status_str = "Low Confidence"
-        else:
-            print(f"  -> [Empty] Archiving to empties/")
-            dest_path = os.path.join(EMPTIES_DIR, new_filename)
-            status_str = "Empty"
-
-        annotated_image_path = None
-        if max_conf > 0 and annotated_img is not None:
-            annotated_image_path = os.path.join(ANNOTATED_DIR, f"{final_dest_name}.jpg")
-            annotated_img.save(annotated_image_path)
-
-        shutil.move(item["src_path"], dest_path)
-        remove_empty_parents(item["src_path"], folder_path)
-
-        current_result = {
-            "timestamp": timestamp_str,
-            "camera": label,
-            "original_filename": filename,
-            "archived_filename": new_filename,
-            "annotated_filename": annotated_image_path,
-            "status": status_str,
-            "max_confidence": round(float(max_conf), 2),
-        }
-        print(current_result)
-
-        if max_conf > 0:
-            results_data.append(current_result)
 
     try:
         os.rmdir(folder_path)
