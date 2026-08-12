@@ -610,7 +610,8 @@ def get_local_species(dt_obj):
             week=week,
             min_confidence=BIRDSONG_GEO_CONF_THRESHOLD,
         )
-        local_species_cache[week] = predictions.to_set()
+        acoustic_species = set(get_birdsong_model().species_list)
+        local_species_cache[week] = predictions.to_set() & acoustic_species
         print(
             f"  [BIRDNET] Geographic filter: "
             f"{len(local_species_cache[week])} locally plausible classes "
