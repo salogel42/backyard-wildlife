@@ -1,6 +1,7 @@
 import numpy as np
 import os
 import csv
+import calendar
 import shutil
 import subprocess
 import tempfile
@@ -41,7 +42,12 @@ MODEL_VERSION = os.environ.get("WILDLIFE_MODEL_VERSION", "MDV6-yolov9-c")
 # instead of disappearing. Raise this toward 0.2 if you get too many false hits.
 DETECTION_CONF_THRESHOLD = float(os.environ.get("WILDLIFE_CONF_THRESHOLD", "0.1"))
 BIRDSONG_CONF_THRESHOLD = float(
-    os.environ.get("WILDLIFE_BIRD_CONF_THRESHOLD", "0.25")
+    os.environ.get("WILDLIFE_BIRD_CONF_THRESHOLD", "0.60")
+)
+BIRDSONG_LATITUDE = float(os.environ.get("WILDLIFE_LATITUDE", "37.8715"))
+BIRDSONG_LONGITUDE = float(os.environ.get("WILDLIFE_LONGITUDE", "-122.2730"))
+BIRDSONG_GEO_CONF_THRESHOLD = float(
+    os.environ.get("WILDLIFE_GEO_CONF_THRESHOLD", "0.03")
 )
 CSV_BATCH_SIZE = max(1, int(os.environ.get("WILDLIFE_CSV_BATCH_SIZE", "50")))
 MOTION_CANDIDATES_ENABLED = os.environ.get("WILDLIFE_MOTION_CANDIDATES", "1") != "0"
@@ -151,6 +157,8 @@ def load_detection_model():
 
 detection_model = None
 birdsong_model = None
+birdsong_geo_model = None
+local_species_cache = {}
 
 ANIMAL_CLASS_ID = 0  # MegaDetector: 0=animal, 1=person, 2=vehicle
 pending_results = {}
@@ -158,8 +166,8 @@ logged_result_counts = {"camera": 0, "birdsong": 0}
 CAMERA_CSV_FIELDNAMES = [
     "timestamp",
     "camera",
-    "original_filename",
-    "archived_filename",
+    "filename",
+    "source_filename",
     "annotated_filename",
     "status",
     "max_confidence",
@@ -167,8 +175,8 @@ CAMERA_CSV_FIELDNAMES = [
 BIRDSONG_CSV_FIELDNAMES = [
     "timestamp",
     "camera",
-    "original_filename",
-    "archived_filename",
+    "filename",
+    "source_filename",
     "species",
     "confidence",
 ]
@@ -201,6 +209,40 @@ def daily_csv_path(log_type, timestamp):
     )
 
 
+def normalize_csv_result(result):
+    """Use the archived name as the primary CSV filename."""
+    normalized = dict(result)
+    normalized["filename"] = normalized.pop(
+        "filename", normalized.pop("archived_filename", "")
+    )
+    normalized["source_filename"] = normalized.pop(
+        "source_filename", normalized.pop("original_filename", "")
+    )
+    return normalized
+
+
+def migrate_csv_schema(csv_path, fieldnames):
+    """Rewrite an older daily CSV to filename/source_filename columns."""
+    if not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
+        return
+    with open(csv_path, newline="") as csv_file:
+        reader = csv.DictReader(csv_file)
+        if reader.fieldnames == fieldnames:
+            return
+        rows = [normalize_csv_result(row) for row in reader]
+
+    temp_path = f"{csv_path}.tmp"
+    with open(temp_path, mode="w", newline="") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(
+            {field: row.get(field, "") for field in fieldnames}
+            for row in rows
+        )
+    os.replace(temp_path, csv_path)
+    print(f"  [CSV] Updated existing log schema: {csv_path}")
+
+
 def flush_results(force=False):
     """Append ready camera/birdsong batches to their daily CSV files."""
     flushed = 0
@@ -214,6 +256,7 @@ def flush_results(force=False):
             if log_type == "camera"
             else BIRDSONG_CSV_FIELDNAMES
         )
+        migrate_csv_schema(csv_path, fieldnames)
         file_has_content = os.path.exists(csv_path) and os.path.getsize(csv_path) > 0
         with open(csv_path, mode="a", newline="") as csv_file:
             writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
@@ -233,7 +276,9 @@ def flush_results(force=False):
 def queue_result(log_type, result):
     """Queue one visual/audio result in its capture-date CSV batch."""
     csv_path = daily_csv_path(log_type, result["timestamp"])
-    pending_results.setdefault((log_type, csv_path), []).append(result)
+    pending_results.setdefault((log_type, csv_path), []).append(
+        normalize_csv_result(result)
+    )
     flush_results()
 
 
@@ -535,7 +580,46 @@ def get_birdsong_model():
     return birdsong_model
 
 
-def detect_birdsong(video_path):
+def get_birdsong_geo_model():
+    """Load BirdNET's location/season model once."""
+    global birdsong_geo_model
+    if birdsong_geo_model is None:
+        import birdnet
+
+        print("  Loading BirdNET V3 geographic filter (first video only)...")
+        started = time.time()
+        birdsong_geo_model = birdnet.load("geo", "3.0", "onnx")
+        print(f"  BirdNET geographic filter ready in {time.time() - started:.1f}s")
+    return birdsong_geo_model
+
+
+def birdnet_week(dt_obj):
+    """Convert a calendar date to BirdNET's 48-part annual index."""
+    days_in_year = 366 if calendar.isleap(dt_obj.year) else 365
+    day_index = dt_obj.timetuple().tm_yday - 1
+    return min(48, (day_index * 48 // days_in_year) + 1)
+
+
+def get_local_species(dt_obj):
+    """Return species BirdNET considers plausible near Berkeley for the date."""
+    week = birdnet_week(dt_obj)
+    if week not in local_species_cache:
+        predictions = get_birdsong_geo_model().predict(
+            BIRDSONG_LATITUDE,
+            BIRDSONG_LONGITUDE,
+            week=week,
+            min_confidence=BIRDSONG_GEO_CONF_THRESHOLD,
+        )
+        local_species_cache[week] = predictions.to_set()
+        print(
+            f"  [BIRDNET] Geographic filter: "
+            f"{len(local_species_cache[week])} locally plausible classes "
+            f"for week {week}."
+        )
+    return local_species_cache[week]
+
+
+def detect_birdsong(video_path, dt_obj):
     """Extract a video's audio and return top BirdNET species detections.
 
     The returned list contains (common_name, confidence) tuples, one per
@@ -568,6 +652,7 @@ def detect_birdsong(video_path):
             n_workers=1,
             batch_size=1,
             default_confidence_threshold=BIRDSONG_CONF_THRESHOLD,
+            custom_species_list=get_local_species(dt_obj),
             show_stats=None,
         )
         best_by_species = {}
@@ -836,7 +921,7 @@ def process_batch(camera_name, label, folder_path, filenames):
         else:
             print(f"\n\n**Processing video:** {filename} ({idx}/{total})")
             max_conf, annotated_img, motion_img = process_video(src_path)
-            bird_detections = detect_birdsong(src_path)
+            bird_detections = detect_birdsong(src_path, dt_obj)
             selected_annotation = (
                 motion_img
                 if bird_detections and motion_img is not None

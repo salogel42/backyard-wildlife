@@ -130,6 +130,10 @@ birdsong_detections_2026-08-10.csv
 Birdsong CSVs contain one row per detected species. If a video has both a visual
 animal detection and birdsong, its visual result is written to the camera CSV
 and its species results are written to the birdsong CSV.
+The primary `filename` column is the new date-first archive name; the original
+camera name (such as `DSCF0171.MP4`) is retained as `source_filename`. Existing
+daily CSVs using `archived_filename`/`original_filename` are migrated
+automatically the next time the script appends to them.
 
 For videos with birdsong, the processor also checks adjacent frames for a short,
 spatially coherent motion event. When MegaDetector localizes the wrong object
@@ -151,11 +155,13 @@ existing visual confidence routing. The first video run downloads and caches the
 The bundled ffmpeg dependency extracts audio, so no separate Homebrew install is
 required.
 
-The default BirdNET threshold is `0.25`. Raise it if ambient noise creates false
-positives:
+Acoustic results are filtered through BirdNET's geographic model for Berkeley,
+California (`37.8715, -122.2730`) and the capture period. This removes
+out-of-range guesses such as Tawny Owl while retaining locally plausible species
+such as Great Horned Owl. Override the coordinates if the camera moves.
 
 ```bash
-WILDLIFE_BIRD_CONF_THRESHOLD=0.5 python3 process_wildlife.py
+WILDLIFE_LATITUDE=37.9 WILDLIFE_LONGITUDE=-122.5 python3 process_wildlife.py
 ```
 
 ### Tuning detections
@@ -166,7 +172,10 @@ environment variables (no code edit needed):
 | Setting | Env var | Default | Purpose |
 | --- | --- | --- | --- |
 | `DETECTION_CONF_THRESHOLD` | `WILDLIFE_CONF_THRESHOLD` | `0.1` | Lowest confidence recorded. Lower = catch more faint animals (fewer false empties); raise toward `0.2` to cut low-confidence noise. |
-| `BIRDSONG_CONF_THRESHOLD` | `WILDLIFE_BIRD_CONF_THRESHOLD` | `0.25` | Lowest BirdNET confidence routed to `output/birdsong/`. |
+| `BIRDSONG_CONF_THRESHOLD` | `WILDLIFE_BIRD_CONF_THRESHOLD` | `0.60` | Lowest BirdNET acoustic confidence routed to `output/birdsong/`. |
+| `BIRDSONG_LATITUDE` | `WILDLIFE_LATITUDE` | `37.8715` | Camera latitude used to filter locally plausible species. |
+| `BIRDSONG_LONGITUDE` | `WILDLIFE_LONGITUDE` | `-122.2730` | Camera longitude used to filter locally plausible species. |
+| `BIRDSONG_GEO_CONF_THRESHOLD` | `WILDLIFE_GEO_CONF_THRESHOLD` | `0.03` | Minimum BirdNET geographic occurrence score. |
 | `CSV_BATCH_SIZE` | `WILDLIFE_CSV_BATCH_SIZE` | `50` | Number of detection rows buffered before appending to the CSV. |
 | `MOTION_CANDIDATES_ENABLED` | `WILDLIFE_MOTION_CANDIDATES` | `1` | Enables video motion-review boxes (`0` disables). |
 | `MOTION_DIFF_THRESHOLD` | `WILDLIFE_MOTION_THRESHOLD` | `24` | Pixel-change threshold for video motion candidates. |
