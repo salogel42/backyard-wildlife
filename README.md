@@ -95,15 +95,41 @@ For each file the processor:
 
 - runs MegaDetector v6 (on video it samples ~1 frame/second),
 - analyzes video audio with BirdNET V3 and moves positive clips to
-  `output/birdsong/` (species and confidence are included in the CSV status),
+  that camera's `birdsong/` folder,
 - **moves the file immediately** after it is processed (you do not have to wait
   for the whole batch to finish detecting),
-- routes it into `output/high_confidence`, `output/med_confidence`,
-  `output/low_confidence`, `output/empties`, or `output/false_positives` based on
-  the max animal confidence, renamed with a `conf<NN>_<camera>_<timestamp>` prefix,
-- saves an annotated copy (bounding boxes + labels) to `output/annotated/`,
-- queues detection rows and flushes them to `backyard_wildlife_log.csv` every
-  50 detections (plus a final partial batch when the run finishes).
+- routes it by camera and confidence, with date-first filenames such as
+  `2026-08-10_09-14-52-871800_conf068_cam1.jpg`,
+- saves direct-photo annotations separately from video stills,
+- queues visual and birdsong rows independently and flushes them to capture-date
+  CSV files every 50 detections (plus a final partial batch).
+
+New output uses this layout (existing archived files are left where they are):
+
+```
+output/
+  cam1/
+    high_confidence/
+    med_confidence/
+    low_confidence/
+    empties/
+    false_positives/
+    birdsong/
+    annotated/
+      photos/
+      video_stills/
+```
+
+CSV logs are separate and date-labelled:
+
+```
+camera_detections_2026-08-10.csv
+birdsong_detections_2026-08-10.csv
+```
+
+Birdsong CSVs contain one row per detected species. If a video has both a visual
+animal detection and birdsong, its visual result is written to the camera CSV
+and its species results are written to the birdsong CSV.
 
 Repeat-detection elimination learns background spots from photos already
 processed in the current batch, so the first ~`RDE_MIN_REPEATS` photos route on
@@ -113,8 +139,8 @@ raw detections; later photos in the same batch get static-box filtering.
 
 Birdsong analysis runs only for videos and uses their embedded audio track.
 Videos with a bird call at or above the threshold are routed to
-`output/birdsong/`; videos without birdsong continue through the existing visual
-confidence routing. The first video run downloads and caches the BirdNET model.
+that camera's `birdsong/` folder; videos without birdsong continue through the
+existing visual confidence routing. The first video run downloads and caches the BirdNET model.
 The bundled ffmpeg dependency extracts audio, so no separate Homebrew install is
 required.
 

@@ -17,25 +17,15 @@ import supervision as sv
 # 1. Paths configuration
 BASE_ARCHIVE_DIR = os.path.expanduser("~/BackyardWildlifeArchive")
 INCOMING_DIR = os.path.join(BASE_ARCHIVE_DIR, "incoming")
-ANNOTATED_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/annotated")
-HIGH_CONF_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/high_confidence")
-MED_CONF_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/med_confidence")
-LOW_CONF_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/low_confidence")
-EMPTIES_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/empties")
-BIRDSONG_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/birdsong")
-# Static/background false positives filtered by repeat-detection elimination.
-FALSE_POS_DIR = os.path.join(BASE_ARCHIVE_DIR, "output/false_positives")
-OUTPUT_CSV = "backyard_wildlife_log.csv"
-CSV_PATH = os.path.join(BASE_ARCHIVE_DIR, OUTPUT_CSV)
-
-# Ensure destination directories exist
-os.makedirs(HIGH_CONF_DIR, exist_ok=True)
-os.makedirs(MED_CONF_DIR, exist_ok=True)
-os.makedirs(LOW_CONF_DIR, exist_ok=True)
-os.makedirs(EMPTIES_DIR, exist_ok=True)
-os.makedirs(BIRDSONG_DIR, exist_ok=True)
-os.makedirs(FALSE_POS_DIR, exist_ok=True)
-os.makedirs(ANNOTATED_DIR, exist_ok=True)
+OUTPUT_ROOT = os.path.join(BASE_ARCHIVE_DIR, "output")
+OUTPUT_TIERS = (
+    "high_confidence",
+    "med_confidence",
+    "low_confidence",
+    "empties",
+    "birdsong",
+    "false_positives",
+)
 
 # --- Tunable behavior (overridable via environment variables) ---------------
 
@@ -160,9 +150,9 @@ detection_model = None
 birdsong_model = None
 
 ANIMAL_CLASS_ID = 0  # MegaDetector: 0=animal, 1=person, 2=vehicle
-results_data = []
-logged_result_count = 0
-CSV_FIELDNAMES = [
+pending_results = {}
+logged_result_counts = {"camera": 0, "birdsong": 0}
+CAMERA_CSV_FIELDNAMES = [
     "timestamp",
     "camera",
     "original_filename",
@@ -171,37 +161,76 @@ CSV_FIELDNAMES = [
     "status",
     "max_confidence",
 ]
+BIRDSONG_CSV_FIELDNAMES = [
+    "timestamp",
+    "camera",
+    "original_filename",
+    "archived_filename",
+    "species",
+    "confidence",
+]
 photo_extensions = (".jpg", ".jpeg", ".png")
 video_extensions = (".mp4", ".avi", ".mov")
 
 
-def flush_results(force=False):
-    """Append pending detection rows in batches and clear them from memory."""
-    global logged_result_count
+def camera_output_dir(camera_name, *parts):
+    """Return/create a path within one camera's output tree."""
+    path = os.path.join(OUTPUT_ROOT, camera_name, *parts)
+    os.makedirs(path, exist_ok=True)
+    return path
 
-    if not results_data or (not force and len(results_data) < CSV_BATCH_SIZE):
-        return 0
 
-    rows = list(results_data)
-    file_has_content = os.path.exists(CSV_PATH) and os.path.getsize(CSV_PATH) > 0
-    with open(CSV_PATH, mode="a", newline="") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDNAMES)
-        if not file_has_content:
-            writer.writeheader()
-        writer.writerows(rows)
+def ensure_camera_output_dirs(camera_name):
+    """Create all output destinations for one camera."""
+    for tier in OUTPUT_TIERS:
+        camera_output_dir(camera_name, tier)
+    camera_output_dir(camera_name, "annotated", "photos")
+    camera_output_dir(camera_name, "annotated", "video_stills")
 
-    results_data.clear()
-    logged_result_count += len(rows)
-    print(
-        f"  [CSV] Flushed {len(rows)} detection row(s) "
-        f"({logged_result_count} total) to {CSV_PATH}"
+
+def daily_csv_path(log_type, timestamp):
+    """Return a camera/birdsong CSV path named by capture date."""
+    capture_date = timestamp[:10]
+    if len(capture_date) != 10:
+        capture_date = datetime.now().strftime("%Y-%m-%d")
+    return os.path.join(
+        BASE_ARCHIVE_DIR, f"{log_type}_detections_{capture_date}.csv"
     )
-    return len(rows)
 
 
-def queue_result(result):
-    """Queue one CSV result and flush automatically at the batch size."""
-    results_data.append(result)
+def flush_results(force=False):
+    """Append ready camera/birdsong batches to their daily CSV files."""
+    flushed = 0
+    for key, pending in list(pending_results.items()):
+        if not pending or (not force and len(pending) < CSV_BATCH_SIZE):
+            continue
+        log_type, csv_path = key
+        rows = list(pending)
+        fieldnames = (
+            CAMERA_CSV_FIELDNAMES
+            if log_type == "camera"
+            else BIRDSONG_CSV_FIELDNAMES
+        )
+        file_has_content = os.path.exists(csv_path) and os.path.getsize(csv_path) > 0
+        with open(csv_path, mode="a", newline="") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            if not file_has_content:
+                writer.writeheader()
+            writer.writerows(rows)
+        pending.clear()
+        logged_result_counts[log_type] += len(rows)
+        flushed += len(rows)
+        print(
+            f"  [CSV] Flushed {len(rows)} {log_type} row(s) "
+            f"to {csv_path}"
+        )
+    return flushed
+
+
+def queue_result(log_type, result):
+    """Queue one visual/audio result in its capture-date CSV batch."""
+    csv_path = daily_csv_path(log_type, result["timestamp"])
+    pending_results.setdefault((log_type, csv_path), []).append(result)
     flush_results()
 
 
@@ -509,40 +538,44 @@ def apply_rde_filter(detections, normalized_coords, static_locations):
     return detections[mask]
 
 
-def route_photo(label, dt_obj, ext, max_conf, filtered_by_rde, timestamp_str):
+def route_photo(
+    camera_name, label, dt_obj, ext, max_conf, filtered_by_rde, timestamp_str
+):
     """Pick archive tier and status string for a photo."""
     if filtered_by_rde:
         print(f"  -> [FALSE POSITIVE / RDE] [{timestamp_str}] recurring background box removed -> false_positives/")
-        tier_dir = FALSE_POS_DIR
+        tier_name = "false_positives"
         status_str = "Repeat Detection (filtered)"
     elif max_conf >= 0.7:
         print(f"  -> [ANIMAL FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to high_confidence/")
-        tier_dir = HIGH_CONF_DIR
+        tier_name = "high_confidence"
         status_str = "Animal Detected"
     elif max_conf >= 0.3:
         print(f"  -> [ANIMAL MAYBE FOUND] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to med_confidence/")
-        tier_dir = MED_CONF_DIR
+        tier_name = "med_confidence"
         status_str = "Animal Detected"
     elif max_conf > 0:
         print(f"  -> [LOW CONFIDENCE] [{timestamp_str}] (Conf: {max_conf:.2f}) -> Saved to low_confidence/")
-        tier_dir = LOW_CONF_DIR
+        tier_name = "low_confidence"
         status_str = "Low Confidence"
     else:
         print(f"  -> [Empty] Archiving to empties/")
-        tier_dir = EMPTIES_DIR
+        tier_name = "empties"
         status_str = "Empty"
 
     conf_int = int(round(max_conf, 2) * 100)
     conf_prefix = f"conf{conf_int:03d}"
     time_slug = dt_obj.strftime("%Y-%m-%d_%H-%M-%S-%f")
-    base_slug = f"{conf_prefix}_{label}_{time_slug}"
-    final_dest_name = unique_dest_name(base_slug, ext)
+    base_slug = f"{time_slug}_{conf_prefix}_{label}"
+    final_dest_name = unique_dest_name(camera_name, base_slug, ext)
     new_filename = f"{final_dest_name}{ext}"
-    dest_path = os.path.join(tier_dir, new_filename)
+    dest_path = os.path.join(camera_output_dir(camera_name, tier_name), new_filename)
     return dest_path, new_filename, final_dest_name, status_str
 
 
-def route_birdsong(label, dt_obj, ext, detections, timestamp_str):
+def route_birdsong(
+    camera_name, label, dt_obj, ext, detections, timestamp_str
+):
     """Route a video with BirdNET detections to the birdsong archive."""
     species, max_conf = detections[0]
     print(
@@ -551,22 +584,18 @@ def route_birdsong(label, dt_obj, ext, detections, timestamp_str):
     )
     conf_int = int(round(max_conf, 2) * 100)
     time_slug = dt_obj.strftime("%Y-%m-%d_%H-%M-%S-%f")
-    base_slug = f"birdconf{conf_int:03d}_{label}_{time_slug}"
-    final_dest_name = unique_dest_name(base_slug, ext)
+    base_slug = f"{time_slug}_birdconf{conf_int:03d}_{label}"
+    final_dest_name = unique_dest_name(camera_name, base_slug, ext)
     new_filename = f"{final_dest_name}{ext}"
-    species_summary = "; ".join(
-        f"{name} ({confidence:.2f})" for name, confidence in detections
-    )
     return (
-        os.path.join(BIRDSONG_DIR, new_filename),
+        os.path.join(camera_output_dir(camera_name, "birdsong"), new_filename),
         new_filename,
         final_dest_name,
-        f"Birdsong Detected: {species_summary}",
         max_conf,
     )
 
 
-def unique_dest_name(base_slug, ext):
+def unique_dest_name(camera_name, base_slug, ext):
     """Return a destination base name whose file (base + ext) does not already
     exist in any archive tier, so two captures that share a timestamp can't
     overwrite each other. The extension must be included in the check because
@@ -575,22 +604,17 @@ def unique_dest_name(base_slug, ext):
     counter = 1
     final = base_slug
     while any(
-        os.path.exists(os.path.join(d, final + ext))
-        for d in (
-            HIGH_CONF_DIR,
-            MED_CONF_DIR,
-            LOW_CONF_DIR,
-            EMPTIES_DIR,
-            FALSE_POS_DIR,
-            BIRDSONG_DIR,
+        os.path.exists(
+            os.path.join(camera_output_dir(camera_name, tier), final + ext)
         )
+        for tier in OUTPUT_TIERS
     ):
         final = f"{base_slug}_{counter}"
         counter += 1
     return final
 
 
-def process_batch(label, folder_path, filenames):
+def process_batch(camera_name, label, folder_path, filenames):
     """Process one fixed-camera batch: detect, route, and move each file as it
     is processed (no waiting for the whole batch). Repeat-detection elimination
     uses only photos already processed in this batch, so early photos route on
@@ -630,7 +654,13 @@ def process_batch(label, folder_path, filenames):
             filtered_by_rde = had_animal and max_conf == 0.0
 
             dest_path, new_filename, final_dest_name, status_str = route_photo(
-                label, dt_obj, ext, max_conf, filtered_by_rde, timestamp_str
+                camera_name,
+                label,
+                dt_obj,
+                ext,
+                max_conf,
+                filtered_by_rde,
+                timestamp_str,
             )
 
             annotated_image_path = None
@@ -638,7 +668,10 @@ def process_batch(label, folder_path, filenames):
                 try:
                     img = Image.open(src_path).convert("RGB")
                     annotated_img = annotate_image_with_detections(img, kept)
-                    annotated_image_path = os.path.join(ANNOTATED_DIR, f"{final_dest_name}.jpg")
+                    annotated_image_path = os.path.join(
+                        camera_output_dir(camera_name, "annotated", "photos"),
+                        f"{final_dest_name}.jpg",
+                    )
                     annotated_img.save(annotated_image_path)
                 except Exception as e:
                     print(f"  (could not annotate {filename}: {e})")
@@ -658,7 +691,7 @@ def process_batch(label, folder_path, filenames):
             print(current_result)
 
             if max_conf > 0 or filtered_by_rde:
-                queue_result(current_result)
+                queue_result("camera", current_result)
 
             rde_items.append({"detections": detections, "normalized_coords": norm})
 
@@ -672,20 +705,40 @@ def process_batch(label, folder_path, filenames):
                     dest_path,
                     new_filename,
                     final_dest_name,
-                    status_str,
                     logged_conf,
                 ) = route_birdsong(
-                    label, dt_obj, ext, bird_detections, timestamp_str
+                    camera_name,
+                    label,
+                    dt_obj,
+                    ext,
+                    bird_detections,
+                    timestamp_str,
                 )
+                species_summary = "; ".join(
+                    f"{name} ({confidence:.2f})"
+                    for name, confidence in bird_detections
+                )
+                status_str = f"Birdsong Detected: {species_summary}"
             else:
                 dest_path, new_filename, final_dest_name, status_str = route_photo(
-                    label, dt_obj, ext, max_conf, False, timestamp_str
+                    camera_name,
+                    label,
+                    dt_obj,
+                    ext,
+                    max_conf,
+                    False,
+                    timestamp_str,
                 )
                 logged_conf = max_conf
 
             annotated_image_path = None
             if max_conf > 0 and annotated_img is not None:
-                annotated_image_path = os.path.join(ANNOTATED_DIR, f"{final_dest_name}.jpg")
+                annotated_image_path = os.path.join(
+                    camera_output_dir(
+                        camera_name, "annotated", "video_stills"
+                    ),
+                    f"{final_dest_name}.jpg",
+                )
                 annotated_img.save(annotated_image_path)
 
             shutil.move(src_path, dest_path)
@@ -702,8 +755,24 @@ def process_batch(label, folder_path, filenames):
             }
             print(current_result)
 
-            if max_conf > 0 or bird_detections:
-                queue_result(current_result)
+            if max_conf > 0:
+                visual_result = dict(current_result)
+                visual_result["status"] = "Animal Detected"
+                visual_result["max_confidence"] = round(float(max_conf), 2)
+                queue_result("camera", visual_result)
+
+            for species, confidence in bird_detections:
+                queue_result(
+                    "birdsong",
+                    {
+                        "timestamp": timestamp_str,
+                        "camera": label,
+                        "original_filename": filename,
+                        "archived_filename": new_filename,
+                        "species": species,
+                        "confidence": round(float(confidence), 2),
+                    },
+                )
 
     if not processed_any:
         print(f"  Warning: no processable media in batch {label}. "
@@ -717,11 +786,12 @@ def process_batch(label, folder_path, filenames):
 
 def main():
     """Load models and process all staged camera folders."""
-    global detection_model, logged_result_count
+    global detection_model
 
     # main() can be called in tests or an interactive process more than once.
-    results_data.clear()
-    logged_result_count = 0
+    pending_results.clear()
+    logged_result_counts["camera"] = 0
+    logged_result_counts["birdsong"] = 0
 
     if not os.path.exists(INCOMING_DIR):
         print(f"Incoming directory not found: {INCOMING_DIR}")
@@ -743,6 +813,7 @@ def main():
 
     # Discover batches per camera and process each independently.
     for camera_name in subfolders:
+        ensure_camera_output_dirs(camera_name)
         cam_folder_path = os.path.join(INCOMING_DIR, camera_name)
         subdirs = sorted(
             d for d in os.listdir(cam_folder_path)
@@ -758,7 +829,12 @@ def main():
                 batch_path = os.path.join(cam_folder_path, batch)
                 media_files = collect_media_files(batch_path)
                 if media_files:
-                    process_batch(f"{camera_name}_{batch}", batch_path, media_files)
+                    process_batch(
+                        camera_name,
+                        f"{camera_name}_{batch}",
+                        batch_path,
+                        media_files,
+                    )
                 else:
                     contents = summarize_folder_contents(batch_path)
                     print(
@@ -767,13 +843,17 @@ def main():
                         f"contains: {contents})."
                     )
             if loose_files:
-                process_batch(camera_name, cam_folder_path, loose_files)
+                process_batch(
+                    camera_name, camera_name, cam_folder_path, loose_files
+                )
         elif loose_files:
-            process_batch(camera_name, cam_folder_path, loose_files)
+            process_batch(camera_name, camera_name, cam_folder_path, loose_files)
         else:
             media_files = collect_media_files(cam_folder_path)
             if media_files:
-                process_batch(camera_name, cam_folder_path, media_files)
+                process_batch(
+                    camera_name, camera_name, cam_folder_path, media_files
+                )
             else:
                 contents = summarize_folder_contents(cam_folder_path)
                 print(
@@ -783,9 +863,12 @@ def main():
                 )
 
     flush_results(force=True)
-    if logged_result_count:
+    total_logged = sum(logged_result_counts.values())
+    if total_logged:
         print(
-            f"\nDone! Logged {logged_result_count} detection hits to {CSV_PATH}"
+            f"\nDone! Logged {logged_result_counts['camera']} camera row(s) and "
+            f"{logged_result_counts['birdsong']} birdsong row(s) "
+            "to daily CSV files."
         )
     else:
         print("\nDone! No detections found across scanned folders.")
