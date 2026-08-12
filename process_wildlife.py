@@ -7,7 +7,7 @@ import tempfile
 import time
 import urllib.request
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageDraw
 import cv2
 import imageio_ffmpeg
 import torch
@@ -44,6 +44,9 @@ BIRDSONG_CONF_THRESHOLD = float(
     os.environ.get("WILDLIFE_BIRD_CONF_THRESHOLD", "0.25")
 )
 CSV_BATCH_SIZE = max(1, int(os.environ.get("WILDLIFE_CSV_BATCH_SIZE", "50")))
+MOTION_CANDIDATES_ENABLED = os.environ.get("WILDLIFE_MOTION_CANDIDATES", "1") != "0"
+MOTION_DIFF_THRESHOLD = int(os.environ.get("WILDLIFE_MOTION_THRESHOLD", "24"))
+MOTION_MIN_AREA = int(os.environ.get("WILDLIFE_MOTION_MIN_AREA", "120"))
 
 # Repeat-detection elimination (RDE). A fixed trail cam repeatedly flags the same
 # static object -- a branch, trunk, or rock -- as an "animal" in nearly the same
@@ -338,20 +341,81 @@ def detect_image(image_path):
         return None, []
 
 
+def _boxes_track_together(a, b):
+    """Whether two small-frame motion boxes plausibly belong to one object."""
+    acx, acy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
+    bcx, bcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    scale = max(
+        a[2] - a[0],
+        a[3] - a[1],
+        b[2] - b[0],
+        b[3] - b[1],
+        1,
+    )
+    return abs(acx - bcx) <= scale * 1.5 and abs(acy - bcy) <= scale * 1.5
+
+
+def select_motion_candidate(candidates):
+    """Select a coherent, locally dominant motion event or return None."""
+    strong = [c for c in candidates if c["area"] >= MOTION_MIN_AREA]
+    if not strong:
+        return None
+
+    peak = max(strong, key=lambda c: c["area"])
+    nearby = [
+        c
+        for c in strong
+        if abs(c["frame"] - peak["frame"]) <= 6
+        and _boxes_track_together(c["box"], peak["box"])
+    ]
+    if len(nearby) < 3:
+        return None
+
+    baseline_areas = [c["area"] for c in candidates if c not in nearby]
+    baseline = float(np.median(baseline_areas)) if baseline_areas else 0.0
+    if baseline > 0 and peak["area"] < baseline * 3:
+        return None
+    return peak
+
+
+def annotate_motion_candidate(img, normalized_box):
+    """Draw a padded, explicitly non-species motion-review box."""
+    annotated = img.copy()
+    draw = ImageDraw.Draw(annotated)
+    width, height = annotated.size
+    x1, y1, x2, y2 = normalized_box
+    box = (
+        int(x1 * width),
+        int(y1 * height),
+        int(x2 * width),
+        int(y2 * height),
+    )
+    line_width = max(3, width // 400)
+    draw.rectangle(box, outline=(255, 165, 0), width=line_width)
+    text_y = max(0, box[1] - 24)
+    draw.rectangle(
+        (box[0], text_y, min(width, box[0] + 180), text_y + 24),
+        fill=(255, 165, 0),
+    )
+    draw.text((box[0] + 4, text_y + 4), "motion candidate", fill=(0, 0, 0))
+    return annotated
+
+
 def process_video(video_path):
     """Samples frames from a video file and runs MegaDetector.
 
-    Returns (max_confidence, annotated_img). Videos are not run through
-    repeat-detection elimination (moving scenes rarely produce the same static
-    false positive), so their result is finalized here.
+    Returns (max_confidence, detector_annotated_img, motion_annotated_img).
+    The motion image is a review fallback; it does not claim a species.
     """
     max_conf = 0.0
     annotated_img = None
+    motion_candidates = []
+    previous_gray = None
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         print(f"Could not open video: {video_path}")
-        return 0.0, None
+        return 0.0, None, None
 
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0:
@@ -361,11 +425,56 @@ def process_video(video_path):
     if step < 1:
         step = 1
 
+    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    motion_kernel = np.ones((3, 3), np.uint8)
     current_frame = 0
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret:
             break
+
+        if MOTION_CANDIDATES_ENABLED:
+            small = cv2.resize(frame, (480, 270))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            gray = cv2.GaussianBlur(gray, (5, 5), 0)
+            if previous_gray is not None:
+                diff = cv2.absdiff(previous_gray, gray)
+                mask = np.where(
+                    diff > MOTION_DIFF_THRESHOLD, 255, 0
+                ).astype(np.uint8)
+                # Ignore the timestamp/status strip found on trail-camera clips.
+                mask[250:, :] = 0
+                mask = cv2.morphologyEx(
+                    mask, cv2.MORPH_OPEN, motion_kernel
+                )
+                mask = cv2.dilate(mask, motion_kernel)
+                changed_fraction = cv2.countNonZero(mask) / (480 * 250)
+                if changed_fraction < 0.12:
+                    count, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+                    components = []
+                    for component in range(1, count):
+                        x, y, width, height, area = map(
+                            int, stats[component]
+                        )
+                        if (
+                            12 <= area <= 10_000
+                            and x > 2
+                            and x + width < 478
+                            and y < 250
+                        ):
+                            components.append(
+                                {
+                                    "frame": current_frame,
+                                    "area": area,
+                                    "box": (x, y, x + width, y + height),
+                                }
+                            )
+                    if components:
+                        motion_candidates.append(
+                            max(components, key=lambda c: c["area"])
+                        )
+            previous_gray = gray
 
         if current_frame % step == 0:
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -381,7 +490,36 @@ def process_video(video_path):
         current_frame += 1
 
     cap.release()
-    return max_conf, annotated_img
+
+    motion_img = None
+    candidate = select_motion_candidate(motion_candidates)
+    if candidate is not None and frame_width > 0 and frame_height > 0:
+        motion_cap = cv2.VideoCapture(video_path)
+        motion_cap.set(cv2.CAP_PROP_POS_FRAMES, candidate["frame"])
+        ok, motion_frame = motion_cap.read()
+        motion_cap.release()
+        if ok:
+            x1, y1, x2, y2 = candidate["box"]
+            pad_x = (x2 - x1) * 0.2
+            pad_y = (y2 - y1) * 0.2
+            normalized_box = (
+                max(0.0, (x1 - pad_x) / 480),
+                max(0.0, (y1 - pad_y) / 270),
+                min(1.0, (x2 + pad_x) / 480),
+                min(1.0, (y2 + pad_y) / 270),
+            )
+            motion_pil = Image.fromarray(
+                cv2.cvtColor(motion_frame, cv2.COLOR_BGR2RGB)
+            )
+            motion_img = annotate_motion_candidate(
+                motion_pil, normalized_box
+            )
+            print(
+                f"  -> [MOTION] Review candidate at "
+                f"{candidate['frame'] / fps:.2f}s"
+            )
+
+    return max_conf, annotated_img, motion_img
 
 
 def get_birdsong_model():
@@ -697,8 +835,13 @@ def process_batch(camera_name, label, folder_path, filenames):
 
         else:
             print(f"\n\n**Processing video:** {filename} ({idx}/{total})")
-            max_conf, annotated_img = process_video(src_path)
+            max_conf, annotated_img, motion_img = process_video(src_path)
             bird_detections = detect_birdsong(src_path)
+            selected_annotation = (
+                motion_img
+                if bird_detections and motion_img is not None
+                else annotated_img
+            )
 
             if bird_detections:
                 (
@@ -732,14 +875,16 @@ def process_batch(camera_name, label, folder_path, filenames):
                 logged_conf = max_conf
 
             annotated_image_path = None
-            if max_conf > 0 and annotated_img is not None:
+            if selected_annotation is not None and (
+                max_conf > 0 or bird_detections
+            ):
                 annotated_image_path = os.path.join(
                     camera_output_dir(
                         camera_name, "annotated", "video_stills"
                     ),
                     f"{final_dest_name}.jpg",
                 )
-                annotated_img.save(annotated_image_path)
+                selected_annotation.save(annotated_image_path)
 
             shutil.move(src_path, dest_path)
             remove_empty_parents(src_path, folder_path)

@@ -131,6 +131,13 @@ Birdsong CSVs contain one row per detected species. If a video has both a visual
 animal detection and birdsong, its visual result is written to the camera CSV
 and its species results are written to the birdsong CSV.
 
+For videos with birdsong, the processor also checks adjacent frames for a short,
+spatially coherent motion event. When MegaDetector localizes the wrong object
+(for example, a camouflaged bird against a tree), the annotated video still
+prefers an orange `motion candidate` box. This is deliberately a review label,
+not a species claim. Widespread camera shake and isolated one-frame changes are
+rejected.
+
 Repeat-detection elimination learns background spots from photos already
 processed in the current batch, so the first ~`RDE_MIN_REPEATS` photos route on
 raw detections; later photos in the same batch get static-box filtering.
@@ -161,6 +168,9 @@ environment variables (no code edit needed):
 | `DETECTION_CONF_THRESHOLD` | `WILDLIFE_CONF_THRESHOLD` | `0.1` | Lowest confidence recorded. Lower = catch more faint animals (fewer false empties); raise toward `0.2` to cut low-confidence noise. |
 | `BIRDSONG_CONF_THRESHOLD` | `WILDLIFE_BIRD_CONF_THRESHOLD` | `0.25` | Lowest BirdNET confidence routed to `output/birdsong/`. |
 | `CSV_BATCH_SIZE` | `WILDLIFE_CSV_BATCH_SIZE` | `50` | Number of detection rows buffered before appending to the CSV. |
+| `MOTION_CANDIDATES_ENABLED` | `WILDLIFE_MOTION_CANDIDATES` | `1` | Enables video motion-review boxes (`0` disables). |
+| `MOTION_DIFF_THRESHOLD` | `WILDLIFE_MOTION_THRESHOLD` | `24` | Pixel-change threshold for video motion candidates. |
+| `MOTION_MIN_AREA` | `WILDLIFE_MOTION_MIN_AREA` | `120` | Minimum coherent motion area at analysis resolution. |
 | `MODEL_VERSION` | `WILDLIFE_MODEL_VERSION` | `MDV6-yolov9-c` | Detector variant (e.g. `MDV6-yolov9-e` is larger/slower). Note: a bigger model does **not** reliably remove static-background false positives. |
 | `RDE_ENABLED` | `WILDLIFE_RDE` | `1` | Repeat-detection elimination on/off (`0` disables). |
 | `RDE_MIN_REPEATS` | `WILDLIFE_RDE_MIN_REPEATS` | `10` | A box location must recur in this many photos from a camera to count as background. |
